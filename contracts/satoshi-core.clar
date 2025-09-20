@@ -243,3 +243,205 @@
     (ok true)
   )
 )
+
+;; Withdraw principal + earned interest from lending pool
+(define-public (withdraw (amount uint)) 
+  (begin
+    (let
+      (
+        (lender_balance (default-to u0 (get balance (map-get? lender_info tx-sender))))
+        (unlock_block (default-to u0 (get unlock_block (map-get? lender_info tx-sender))))
+        (locked_block (default-to u0 (get locked_block (map-get? lender_info tx-sender))))
+        (contract_balance (unwrap-panic (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token get-balance (as-contract tx-sender))))
+        (lender_pool_balance 
+          (if (> lender_balance u0)
+            (/ 
+              (* lender_balance contract_balance) 
+              (if (> (var-get total_lending_pool) u0)
+                (var-get total_lending_pool)
+                u1
+              )
+            )
+            u0
+          )
+        )
+      )
+      (asserts! (> lender_balance u0) err_not_a_lender)
+      (asserts! (<= amount lender_pool_balance) err_pool_share_exceeded)
+      (asserts! (<= unlock_block stacks-block-height) err_funds_locked)
+      (try! (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token transfer amount (as-contract tx-sender) tx-sender none))
+      (var-set total_lending_pool 
+        (if (< lender_balance amount)
+          (+ 
+            (- (var-get total_lending_pool) lender_balance)
+            (- lender_pool_balance amount)
+          )
+          (- (var-get total_lending_pool) amount)
+        )
+      )
+      (if (>= amount lender_balance)
+        (if (is-eq amount lender_pool_balance)
+          (map-delete lender_info tx-sender)
+          (map-set lender_info tx-sender 
+            {
+              balance: (- lender_pool_balance amount),
+              locked_block: locked_block,
+              unlock_block: unlock_block
+            }
+          )
+        )
+        (if (< lender_balance lender_pool_balance)
+          (map-set lender_info tx-sender 
+            {
+              balance: (- lender_pool_balance amount),
+              locked_block: locked_block,
+              unlock_block: unlock_block
+            }
+          )
+          (map-set lender_info tx-sender 
+            {
+              balance: (- lender_balance amount),
+              locked_block: locked_block,
+              unlock_block: unlock_block
+            }
+          )
+        )
+      )
+    )
+    (print {event: "withdrawal_successful", user: tx-sender, amount: amount})
+    (ok true)
+  )
+)
+
+;; Check maximum available withdrawal amount for lender
+(define-read-only (get-withdrawal-limit (lender principal))
+  (let
+    (
+      (lender_balance (default-to u0 (get balance (map-get? lender_info lender))))
+      (contract_balance (unwrap-panic (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token get-balance (as-contract tx-sender))))
+      (lender_pool_balance 
+        (if (> lender_balance u0)
+          (/ 
+            (* lender_balance contract_balance) 
+            (if (> (var-get total_lending_pool) u0)
+              (var-get total_lending_pool)
+              u1
+            )
+          )
+          u0
+        )
+      )
+    )
+    (asserts! (> lender_balance u0) err_not_a_lender)
+    (ok {withdrawal_limit: lender_pool_balance})
+  )
+)
+
+;; BORROWER INTERFACE - LIQUIDITY ACCESS FUNCTIONS
+
+;; Apply for instant loan with automated credit assessment
+(define-public (apply-for-loan (amount uint)) 
+  (let 
+    (
+      (account_data (default-to {
+          total_loans: u0,
+          on_time_loans: u0,
+          late_loans: u0,
+        } (map-get? account_data_map tx-sender)
+      ))
+      (loan_duration_in_blocks (convert-days-to-blocks (var-get loan_duration_in_days)))
+    )
+    (asserts! (> amount u0) err_input_value_too_small)
+    (asserts! (loan-eligibility tx-sender account_data amount) err_not_eligible)
+    (asserts! (> (unwrap-panic (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token get-balance (as-contract tx-sender))) amount) err_funds_not_available_now)
+    (try! (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token transfer amount (as-contract tx-sender) tx-sender none))
+    (map-set active_loans tx-sender {
+      amount: amount,
+      due_block: (+ stacks-block-height loan_duration_in_blocks),
+      interest_rate: (var-get interest_rate_in_percent),
+      issued_block: stacks-block-height
+    })
+    (map-set account_data_map tx-sender {
+      total_loans: (+ u1 (get total_loans account_data)),
+      on_time_loans: (get on_time_loans account_data),
+      late_loans: (get late_loans account_data),
+    })
+    (print 
+      {
+        event: "loan_granted_successful", 
+        user: tx-sender, 
+        amount_to_repay: (repayment-amount-due tx-sender), 
+        amount: amount, 
+        due_block: (+ stacks-block-height loan_duration_in_blocks), 
+        interest_rate: (var-get interest_rate_in_percent), 
+        issued_block: stacks-block-height
+      })
+    (ok true)
+  )
+)
+
+;; Repay loan with interest and update credit history
+(define-public (repay-loan (who principal))
+  (let 
+    (
+      (loan_data (default-to { amount: u0, due_block: u0, interest_rate: u0, issued_block: u0, } (map-get? active_loans who)))
+      (repayment_amount (repayment-amount-due who))
+    )
+    (asserts! (> (get amount loan_data) u0) err_not_eligible)
+    (try! (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token transfer repayment_amount tx-sender (as-contract tx-sender) none))
+    (check-for-late-payment-and-update-data-after-payment who)
+    (print {event: "loan_repaid_successfully", user: tx-sender, amount: repayment_amount})
+    (ok true)
+  )
+)
+
+;; Calculate total repayment amount (principal + interest)
+(define-read-only (repayment-amount-due (who principal))
+  (let 
+    (
+      (amount (default-to u0 (get amount (map-get? active_loans who))))
+      (interest_rate (default-to u0 (get interest_rate (map-get? active_loans who))))
+    )
+    (if (> interest_rate u0)
+      (+ amount (/ (* amount interest_rate) u100))
+      u0
+    )
+  )
+)
+
+;; Get personalized loan limit based on credit score
+(define-read-only (get-loan-limit-info (who principal))
+  (let
+    (
+      (account_data (default-to {
+          total_loans: u0,
+          on_time_loans: u0,
+          late_loans: u0,
+        } (map-get? account_data_map who)
+      ))
+      (total_loans (get total_loans account_data))
+      (on_time_loans (get on_time_loans account_data))
+      (late_loans (get late_loans account_data))
+      (average_balance (get-average-balance who))
+      (credit_score_limit (loan-limit (+ (repayment-score total_loans on_time_loans late_loans) (activity-score average_balance))))
+    )
+    (asserts! (is-eq total_loans (+ late_loans on_time_loans)) (ok {
+      credit_score: (+ (repayment-score total_loans on_time_loans late_loans) (activity-score average_balance)),
+      credit_score_limit: credit_score_limit,
+      average_balance: average_balance,
+      loan_limit: u0
+    }))
+    (asserts! (< average_balance credit_score_limit) (ok {
+      credit_score: (+ (repayment-score total_loans on_time_loans late_loans) (activity-score average_balance)),
+      credit_score_limit: credit_score_limit,
+      average_balance: average_balance,
+      loan_limit: credit_score_limit
+    }))
+    (ok {
+      credit_score: (+ (repayment-score total_loans on_time_loans late_loans) (activity-score average_balance)),
+      credit_score_limit: credit_score_limit,
+      average_balance: average_balance,
+      loan_limit: average_balance
+    })
+  )
+)
