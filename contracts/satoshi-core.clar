@@ -445,3 +445,133 @@
     })
   )
 )
+
+;; ADMIN GOVERNANCE FUNCTIONS
+
+;; Transfer administrative privileges
+(define-public (set-admin (who principal))
+  (begin  
+    (asserts! (is-admin) err_not_admin)
+    (ok (var-set admin who))
+  )
+)
+
+;; Configure loan duration policy
+(define-public (set-loan-duration-in-days (duration uint))
+  (begin
+    (asserts! (is-admin) err_not_admin)
+    (asserts! (>= duration u7) err_input_value_too_small)
+    (ok (var-set loan_duration_in_days duration))
+  )
+)
+
+;; Configure lender fund lock duration
+(define-public (set-lock-duration-in-days (duration uint))
+  (begin
+    (asserts! (is-admin) err_not_admin)
+    (asserts! (> duration u0) err_input_value_too_small)
+    (ok (var-set lock_duration_in_days duration))
+  )
+)
+
+;; Configure protocol interest rates
+(define-public (set-interest-rate-in-percent (rate uint))
+  (begin
+    (asserts! (is-admin) err_not_admin)
+    (asserts! (> rate u0) err_input_value_too_small)
+    (ok (var-set interest_rate_in_percent rate))
+  )
+)
+
+;; PUBLIC QUERY INTERFACE
+
+;; Get comprehensive loan eligibility assessment
+(define-read-only (get-loan-eligibility-info (who principal))
+  (let
+    (
+      (account_data (default-to 
+        { 
+          total_loans: u0,
+          on_time_loans: u0,
+          late_loans: u0,
+        }
+        (map-get? account_data_map who)
+      ))
+      (total_loans (get total_loans account_data))
+      (on_time_loans (get on_time_loans account_data))
+      (late_loans (get late_loans account_data))
+      (average_balance (get-average-balance who))
+      (credit_score_limit (loan-limit (+ (repayment-score total_loans on_time_loans late_loans) (activity-score average_balance))))
+    )
+    (if (> total_loans (+ on_time_loans late_loans))
+      (ok {
+        message: "address has an unpaid loan",
+        loan_limit: u0,
+        interest_rate: (var-get interest_rate_in_percent),
+        duration: (var-get loan_duration_in_days),
+      })
+      (if (>= credit_score_limit average_balance)
+        (ok {
+          message: "eligible for loan",
+          loan_limit: average_balance,
+          interest_rate: (var-get interest_rate_in_percent),
+          duration: (var-get loan_duration_in_days),
+        })
+        (ok {
+          message: "eligible for loan",
+          loan_limit: credit_score_limit,
+          interest_rate: (var-get interest_rate_in_percent),
+          duration: (var-get loan_duration_in_days),
+        })
+      )
+    )
+  )
+)
+
+;; Get real-time lending pool statistics
+(define-read-only (get-lending-pool-info)
+  (ok {
+    lock_duration_in_days: (var-get lock_duration_in_days),
+    pool_size: (var-get total_lending_pool),
+    contract_balance: (unwrap-panic (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token get-balance (as-contract tx-sender)))
+  })
+)
+
+;; Get detailed lender account information
+(define-read-only (get-lender-info)
+  (let
+    (
+      (lender_balance (default-to u0 (get balance (map-get? lender_info tx-sender))))
+      (contract_balance (unwrap-panic (contract-call? 'ST1F7QA2MDF17S807EPA36TSS8AMEFY4KA9TVGWXT.sbtc-token get-balance (as-contract tx-sender))))
+      (locked_block (default-to u0 (get locked_block (map-get? lender_info tx-sender))))
+      (unlock_block (default-to u0 (get unlock_block (map-get? lender_info tx-sender))))
+    )
+    (ok {
+      lender_balance: lender_balance,
+      lender_pool_balance:  
+        (if (> lender_balance u0)
+          (/ (* lender_balance contract_balance) (var-get total_lending_pool))
+          u0
+        ),
+      locked_block: locked_block,
+      unlock_block: unlock_block,
+      time_in_pool_in_seconds: (/ (- stacks-block-height locked_block) (time-per-block)),
+    })
+  )
+)
+
+;; Get detailed borrower account and loan information
+(define-read-only (get-borrower-info (who principal))
+  (ok {
+    active_loan: (map-get? active_loans who),
+    account_data: (map-get? account_data_map who),
+    repayment_amount_due: (repayment-amount-due who),
+  })
+)
+
+;; Get current blockchain state for debugging and timing
+(define-read-only (get-block-height)
+  (ok {
+    stacks_block_height: stacks-block-height,
+  })
+)
